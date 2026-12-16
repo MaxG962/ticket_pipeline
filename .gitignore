@@ -7,3 +7,4 @@ data/raw/
 data/clean/
 data/quarantine/
 *.duckdb
+*.duckdb.wal
