@@ -1,247 +1,269 @@
-
+from datetime import datetime, timezone
 from pathlib import Path
-from datetime import datetime
 import sys
-import uuid
-
+import time
 import duckdb
 import pandas as pd
 
-from pipeline.validate import validate_tickets
+from pipeline.list_months import discover_files, extract_month_key
+
+DATE_FORMATS = (
+    "%d-%m-%Y %H:%M",
+    "%d-%m-%Y %H:%M:%S",
+    "%Y-%m-%dT%H:%M:%S",
+    "%Y-%m-%d %H:%M:%S",
+    "%d/%m/%y %I:%M %p",
+    "%d/%m/%Y %I:%M %p",
+)
+
+AREA_MAP = {
+    "ALUVA": "ALUVA",
+    "ALWAYE": "ALUVA",
+    "EDAPPALLY": "EDAPPALLY",
+    "EDAPALLY": "EDAPPALLY",
+    "KAKKANAD": "KAKKANAD",
+    "KAKKANAD EAST": "KAKKANAD EAST",
+    "KKD": "KAKKANAD",
+}
 
 
-# Project paths
-PROJECT_DIR = Path(__file__).resolve().parent.parent
-RAW_DIR = PROJECT_DIR / "data" / "raw"
-CLEAN_DIR = PROJECT_DIR / "data" / "clean"
-
-DATABASE_PATH = PROJECT_DIR / "data" / "tarang.duckdb"
-SQL_FILE = PROJECT_DIR / "sql" / "staging.sql"
-
-
-def create_staging_tables(connection):
-    """Create staging tables if they do not already exist."""
-
-    if not SQL_FILE.exists():
-        raise FileNotFoundError(f"SQL file not found: {SQL_FILE}")
-
-    sql_script = SQL_FILE.read_text(encoding="utf-8")
-    connection.execute(sql_script)
+def parse_timestamp(series: pd.Series) -> pd.Series:
+    cleaned = series.fillna("").astype(str).str.strip()
+    parsed = pd.Series(pd.NaT, index=series.index, dtype="datetime64[ns]")
+    for fmt in DATE_FORMATS:
+        mask = parsed.isna() & (cleaned != "")
+        if not mask.any():
+            break
+        parsed.loc[mask] = pd.to_datetime(cleaned.loc[mask], format=fmt, errors="coerce")
+    return parsed
 
 
-def load_monthly_file(file_name: str) -> None:
-    """Load one monthly CSV file into DuckDB."""
+def normalize_area(val: str) -> str:
+    v = (val or "").strip()
+    if not v:
+        return "Unallocated"
+    upper = " ".join(v.upper().split())
+    return AREA_MAP.get(upper, upper)
 
-    source_file = RAW_DIR / file_name
 
-    if not source_file.exists() or source_file.suffix.lower() != ".csv":
-        raise FileNotFoundError(f"Monthly CSV file not found: {source_file}")
+def prepare_month_frames(
+    csv_path: Path, month_key: str
+) -> tuple[pd.DataFrame, pd.DataFrame, int]:
+    raw_df = pd.read_csv(csv_path, dtype=str, keep_default_na=False)
+    rows_read = len(raw_df)
 
-    if file_name == "TB_tickets_targets.csv":
-        raise ValueError("The targets file is not a monthly ticket file.")
-
-    # Read source CSV without automatically converting blanks to NaN.
-    data = pd.read_csv(
-        source_file,
-        dtype="string",
-        keep_default_na=False
+    df = raw_df.copy()
+    df["source_file"] = csv_path.name
+    df["month_key"] = month_key
+    df["ticket_id"] = df["TICKET_ID"].astype(str).str.strip()
+    df["issue_raw"] = df["ISSUE"].astype(str).str.strip()
+    df["issue_norm"] = (
+        df["issue_raw"].str.upper().str.replace(r"\s+", " ", regex=True)
     )
+    df["area_clean"] = df["AREA"].apply(normalize_area)
+    df["state_clean"] = df["STATE"].astype(str).str.strip().str.upper()
+    df["via_clean"] = df["VIA"].astype(str).str.strip().str.upper()
+    df["cust_id_clean"] = df["CUST_ID"].astype(str).str.strip()
+    df["plan_clean"] = df["PLAN"].astype(str).str.strip()
+    df["created_at"] = parse_timestamp(df["CREATED"])
+    df["closed_at"] = parse_timestamp(df["CLOSED"])
+    df["_row_order"] = range(rows_read)
 
-    rows_read = len(data)
+    # Set aside invalid, test, non-fault, or reversed-timestamp rows with a reason code
+    reason = pd.Series("", index=df.index, dtype="object")
+    reason.loc[(df["ticket_id"] == "") & (reason == "")] = "MISSING_TICKET_ID"
+    reason.loc[df["created_at"].isna() & (reason == "")] = "INVALID_CREATED_TS"
+    reason.loc[(df["issue_norm"] == "TEST") & (reason == "")] = "TEST_TICKET"
+    reason.loc[
+        df["issue_norm"].isin({"INSTALLATION", "BILLING"}) & (reason == "")
+    ] = "EXCLUDED_NON_FAULT"
+    reason.loc[
+        df["created_at"].notna()
+        & df["closed_at"].notna()
+        & (df["closed_at"] < df["created_at"])
+        & (reason == "")
+    ] = "CLOSED_BEFORE_CREATED"
 
-    # Keep the original CSV row number (header is row 1).
-    data["source_row_number"] = range(2, rows_read + 2)
+    # Keep one canonical row per ticket_id among valid fault rows; quarantine duplicates
+    candidates = df[reason == ""].sort_values(["ticket_id", "_row_order"])
+    dup_mask = candidates.duplicated(subset=["ticket_id"], keep="first")
+    reason.loc[candidates.index[dup_mask]] = "DUPLICATE_TICKET_ID"
 
-    # Validate the ticket records.
-    valid_rows, rejected_rows = validate_tickets(data)
+    df["quarantine_reason"] = reason
 
-    rows_loaded = len(valid_rows)
-    rows_set_aside = len(rejected_rows)
+    clean_cols = [
+        "ticket_id",
+        "month_key",
+        "source_file",
+        "created_at",
+        "closed_at",
+        "issue_raw",
+        "issue_norm",
+        "area_clean",
+        "state_clean",
+        "via_clean",
+        "cust_id_clean",
+        "plan_clean",
+    ]
+    loaded_df = df[df["quarantine_reason"] == ""][clean_cols].copy()
 
-    # Reconciliation check.
-    if rows_read != rows_loaded + rows_set_aside:
-        raise ValueError("Row reconciliation failed.")
+    # Never carry CUST_NAME or PHONE into quarantined or warehouse tables
+    quarantine_cols = [
+        "ticket_id",
+        "month_key",
+        "source_file",
+        "CREATED",
+        "CLOSED",
+        "ISSUE",
+        "AREA",
+        "STATE",
+        "VIA",
+        "CUST_ID",
+        "PLAN",
+        "quarantine_reason",
+    ]
+    quarantined_df = df[df["quarantine_reason"] != ""][quarantine_cols].copy()
 
-    load_run_id = str(uuid.uuid4())
-    started_at = datetime.now()
+    assert rows_read == len(loaded_df) + len(quarantined_df), (
+        f"Row reconciliation mismatch for {csv_path.name}: "
+        f"read={rows_read}, loaded={len(loaded_df)}, quarantined={len(quarantined_df)}"
+    )
+    return loaded_df, quarantined_df, rows_read
 
-    # Extract the month from a filename such as TB_tickets_2025_11.csv.
+
+def init_db(db_path: Path) -> duckdb.DuckDBPyConnection:
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    con = duckdb.connect(str(db_path))
+    con.execute(
+        """
+        CREATE TABLE IF NOT EXISTS tickets_clean (
+            ticket_id VARCHAR PRIMARY KEY,
+            month_key VARCHAR,
+            source_file VARCHAR,
+            created_at TIMESTAMP,
+            closed_at TIMESTAMP,
+            issue_raw VARCHAR,
+            issue_norm VARCHAR,
+            area_clean VARCHAR,
+            state_clean VARCHAR,
+            via_clean VARCHAR,
+            cust_id_clean VARCHAR,
+            plan_clean VARCHAR
+        );
+
+        CREATE TABLE IF NOT EXISTS tickets_quarantine (
+            ticket_id VARCHAR,
+            month_key VARCHAR,
+            source_file VARCHAR,
+            CREATED VARCHAR,
+            CLOSED VARCHAR,
+            ISSUE VARCHAR,
+            AREA VARCHAR,
+            STATE VARCHAR,
+            VIA VARCHAR,
+            CUST_ID VARCHAR,
+            PLAN VARCHAR,
+            quarantine_reason VARCHAR
+        );
+
+        CREATE TABLE IF NOT EXISTS ingest_run_log (
+            month_key VARCHAR PRIMARY KEY,
+            source_file VARCHAR,
+            rows_read BIGINT,
+            rows_loaded BIGINT,
+            rows_quarantined BIGINT,
+            duration_seconds DOUBLE,
+            updated_at TIMESTAMP
+        );
+        """
+    )
+    return con
+
+
+def ingest_file(con: duckdb.DuckDBPyConnection, file_path: Path) -> None:
+    start = time.perf_counter()
+    month_key = extract_month_key(file_path)
+    loaded_df, quarantined_df, rows_read = prepare_month_frames(file_path, month_key)
+
+    con.execute("BEGIN TRANSACTION;")
     try:
-        date_part = file_name.removeprefix("TB_tickets_").removesuffix(".csv")
-        source_month = datetime.strptime(date_part, "%Y_%m").date().replace(day=1)
-    except ValueError:
-        raise ValueError(f"Unexpected monthly filename format: {file_name}")
+        con.execute("DELETE FROM tickets_clean WHERE month_key = ?;", [month_key])
+        con.execute("DELETE FROM tickets_quarantine WHERE month_key = ?;", [month_key])
 
-    connection = duckdb.connect(str(DATABASE_PATH))
+        con.register("loaded_batch", loaded_df)
+        con.execute("INSERT OR REPLACE INTO tickets_clean SELECT * FROM loaded_batch;")
+        con.unregister("loaded_batch")
 
-    try:
-        create_staging_tables(connection)
+        con.register("quarantined_batch", quarantined_df)
+        con.execute("INSERT INTO tickets_quarantine SELECT * FROM quarantined_batch;")
+        con.unregister("quarantined_batch")
 
-        # Prevent accidental repeat loading of a successful file.
-        previous_run = connection.execute(
+        rows_loaded = len(loaded_df)
+        rows_quarantined = len(quarantined_df)
+        elapsed = round(time.perf_counter() - start, 4)
+        now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+
+        con.execute(
             """
-            SELECT COUNT(*)
-            FROM load_run_log
-            WHERE source_file = ? AND status = 'SUCCESS'
+            INSERT OR REPLACE INTO ingest_run_log (
+                month_key, source_file, rows_read, rows_loaded, rows_quarantined, duration_seconds, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?);
             """,
-            [file_name]
-        ).fetchone()[0]
-
-        if previous_run > 0:
-            print(f"{file_name} has already been loaded successfully.")
-            return
-
-        connection.execute("BEGIN TRANSACTION")
-
-        # Find the next reject ID.
-        next_reject_id = connection.execute(
-            "SELECT COALESCE(MAX(reject_id), 0) + 1 FROM ticket_rejects"
-        ).fetchone()[0]
-
-        # Insert valid records into raw_tickets.
-        raw_records = []
-
-        for _, row in valid_rows.iterrows():
-            raw_records.append((
-                str(row["TICKET_ID"]),
-                str(row["CREATED"]),
-                str(row["CLOSED"]),
-                str(row["ISSUE"]),
-                str(row["AREA"]),
-                str(row["STATE"]),
-                str(row["VIA"]),
-                str(row["CUST_ID"]),
-                str(row["PLAN"]),
-                file_name,
-                int(row["source_row_number"]),
-                load_run_id
-            ))
-
-        if raw_records:
-            connection.executemany(
-                """
-                INSERT INTO raw_tickets (
-                    ticket_id, created_raw, closed_raw,
-                    issue_raw, area_raw, state_raw,
-                    via, cust_id, plan_raw,
-                    source_file, source_row_number, load_run_id
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                raw_records
-            )
-
-        # Insert rejected records into ticket_rejects.
-        reject_records = []
-
-        for position, (_, row) in enumerate(rejected_rows.iterrows()):
-            reason_code = row["reason_code"]
-
-            reject_records.append((
-                next_reject_id + position,
-                load_run_id,
-                file_name,
-                int(row["source_row_number"]),
-                str(row["TICKET_ID"]) or None,
-                reason_code,
-                f"Validation failed: {reason_code}",
-                datetime.now()
-            ))
-
-        if reject_records:
-            connection.executemany(
-                """
-                INSERT INTO ticket_rejects (
-                    reject_id, load_run_id, source_file,
-                    source_row_number, ticket_id,
-                    reason_code, reason_detail, rejected_at
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                reject_records
-            )
-
-        completed_at = datetime.now()
-        duration_seconds = (completed_at - started_at).total_seconds()
-
-        # Record the loading results.
-        connection.execute(
-            """
-            INSERT INTO load_run_log (
-                load_run_id, source_file, source_month,
-                started_at, completed_at,
-                rows_read, rows_loaded, rows_set_aside,
-                status, duration_seconds
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            [
-                load_run_id,
-                file_name,
-                source_month,
-                started_at,
-                completed_at,
-                rows_read,
-                rows_loaded,
-                rows_set_aside,
-                "SUCCESS",
-                duration_seconds
-            ]
+            [month_key, file_path.name, rows_read, rows_loaded, rows_quarantined, elapsed, now_utc],
         )
-
-        connection.execute("COMMIT")
-
-        print("\nMonthly file loaded successfully!")
-        print(f"Source file: {file_name}")
-        print(f"Rows read: {rows_read}")
-        print(f"Rows loaded: {rows_loaded}")
-        print(f"Rows set aside: {rows_set_aside}")
-        print(f"Reconciliation: {rows_read} = {rows_loaded} + {rows_set_aside}")
-        print(f"Load run ID: {load_run_id}")
-
+        con.execute("COMMIT;")
     except Exception:
-        connection.execute("ROLLBACK")
+        con.execute("ROLLBACK;")
         raise
 
-    finally:
-        connection.close()
+    print(
+        f"[{month_key}] file={file_path.name} read={rows_read} "
+        f"loaded={rows_loaded} quarantined={rows_quarantined} time={elapsed}s"
+    )
 
+
+def run_ingest(
+    raw_dir: Path = Path("data/raw"),
+    db_path: Path = Path("data/clean/civicpulse.duckdb"),
+    limit: int | None = None,
+    reverse: bool = False,
+) -> int:
+    files = discover_files(raw_dir=raw_dir, reverse=reverse)
+    if limit is not None:
+        files = files[:limit]
+
+    if not files:
+        print(f"No data files found in {raw_dir}.")
+        return 0
+
+    con = init_db(db_path)
+    try:
+        for file_path in files:
+            ingest_file(con, file_path)
+    finally:
+        con.close()
+
+    return 0
 
 
 def main() -> int:
-    """Load all 12 monthly ticket CSV files."""
+    limit = None
+    reverse = "--reverse" in sys.argv
+    raw_dir = Path("data/raw")
+    db_path = Path("data/clean/civicpulse.duckdb")
 
-    try:
-        CLEAN_DIR.mkdir(parents=True, exist_ok=True)
+    for arg in sys.argv[1:]:
+        if arg == "--reverse":
+            reverse = True
+        elif arg.startswith("--limit="):
+            limit = int(arg.split("=", 1)[1])
+        elif arg.startswith("--raw-dir="):
+            raw_dir = Path(arg.split("=", 1)[1])
+        elif arg.startswith("--db-path="):
+            db_path = Path(arg.split("=", 1)[1])
 
-        monthly_files = sorted(
-            file
-            for file in RAW_DIR.glob("TB_tickets_*.csv")
-            if file.name != "TB_tickets_targets.csv"
-        )
-
-        if len(monthly_files) != 12:
-            raise ValueError(
-                f"Expected 12 monthly files, found {len(monthly_files)}"
-            )
-
-        print(f"Found {len(monthly_files)} monthly files.")
-
-        for file in monthly_files:
-            print(f"\n{'=' * 50}")
-            print(f"Processing: {file.name}")
-            print("=" * 50)
-
-            load_monthly_file(file.name)
-
-        print("\nAll 12 monthly files processed.")
-        return 0
-
-    except Exception as error:
-        print(f"Loader failed: {error}")
-        return 1
+    return run_ingest(raw_dir=raw_dir, db_path=db_path, limit=limit, reverse=reverse)
 
 
 if __name__ == "__main__":
     sys.exit(main())
-
