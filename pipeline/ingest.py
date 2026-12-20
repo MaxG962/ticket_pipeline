@@ -207,47 +207,6 @@ def load_monthly_file(file_name: str) -> None:
         connection.close()
 
 
-import duckdb
-
-
-def load_month(month: str, raw_dir: Path, clean_dir: Path) -> int:
-    """Replace a month's clean Parquet output from matching raw CSV or Parquet files.
-
-    Source files must include YYYY-MM in their filename. Replacing the monthly
-    output makes reruns idempotent: each run starts from the raw source files.
-    Returns the number of rows written.
-    """
-    if len(month) != 7 or month[4] != "-" or not month[:4].isdigit() or not month[5:].isdigit():
-        raise ValueError("month must use YYYY-MM format")
-
-    filename_month = month.replace("-", "_")
-    sources = sorted(
-        [*raw_dir.glob(f"*{month}*.parquet"), *raw_dir.glob(f"*{filename_month}*.csv")]
-    )
-    if not sources:
-        raise FileNotFoundError(f"No CSV or parquet files found for {month} in {raw_dir}")
-
-    clean_dir.mkdir(parents=True, exist_ok=True)
-    output = clean_dir / f"tickets_{month}.parquet"
-    source_sqls = []
-    for path in sources:
-        path_sql = "'" + str(path.resolve()).replace("'", "''") + "'"
-        if path.suffix.lower() == ".csv":
-            source_sqls.append(f"read_csv_auto({path_sql}, header = true)")
-        else:
-            source_sqls.append(f"read_parquet({path_sql})")
-    output_sql = str(output.resolve()).replace("'", "''")
-    output.unlink(missing_ok=True)
-
-    with duckdb.connect() as connection:
-        connection.execute(
-            f"COPY ({' UNION ALL BY NAME '.join(f'SELECT * FROM {source}' for source in source_sqls)}) "
-            f"TO '{output_sql}' (FORMAT PARQUET)"
-        )
-        return connection.execute(
-            "SELECT COUNT(*) FROM read_parquet(?)", [str(output.resolve())]
-        ).fetchone()[0]
-
 
 def main() -> int:
     """Load all 12 monthly ticket CSV files."""
