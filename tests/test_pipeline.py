@@ -4,6 +4,29 @@ import duckdb
 
 from pipeline.ingest import run_ingest
 
+from pipeline.ingest import prepare_month_frames, run_ingest
+
+
+def test_missing_ticket_id_is_quarantined(tmp_path: Path) -> None:
+    csv_path = tmp_path / "TB_tickets_2026_01.csv"
+    csv_path.write_text(
+        "TICKET_ID,CREATED,CLOSED,ISSUE,AREA,STATE,VIA,CUST_NAME,PHONE,CUST_ID,PLAN\n"
+        "TB1001,21-11-2025 10:10,,NO INTERNET,KALOOR,OPEN,APP,Customer A,9999999999,C1001,HOME\n"
+        ",22-11-2025 10:10,,NO INTERNET,KAKKANAD,OPEN,PHONE,Customer B,8888888888,C1002,HOME\n",
+        encoding="utf-8",
+    )
+
+    loaded_df, quarantined_df, rows_read = prepare_month_frames(csv_path, "2026-01")
+
+    assert rows_read == 2
+    assert len(loaded_df) == 1
+    assert len(quarantined_df) == 1
+    assert quarantined_df.iloc[0]["quarantine_reason"] == "MISSING_TICKET_ID"
+    assert "CUST_NAME" not in loaded_df.columns
+    assert "PHONE" not in loaded_df.columns
+    assert "CUST_NAME" not in quarantined_df.columns
+    assert "PHONE" not in quarantined_df.columns
+
 
 def test_ingest_idempotent_and_order_independent(tmp_path: Path) -> None:
     m1 = Path("data/raw/TB_tickets_2026_01.csv")
