@@ -38,26 +38,42 @@ def test_build_tables_populates_and_conserves_counts(temp_db: Path) -> None:
     con = duckdb.connect(str(temp_db), read_only=True)
     try:
         # fact_tickets grain: one row per unique ticket_id
-        fact_rows, distinct_ids = con.execute(
-            "SELECT COUNT(*), COUNT(DISTINCT ticket_id) FROM fact_tickets"
+        fact_rows, distinct_ids, fact_closed, fact_open = con.execute(
+            """
+            SELECT 
+                COUNT(*), 
+                COUNT(DISTINCT ticket_id), 
+                SUM(CASE WHEN is_closed THEN 1 ELSE 0 END),
+                SUM(CASE WHEN NOT is_closed THEN 1 ELSE 0 END) 
+            FROM fact_tickets
+            """
         ).fetchone()
         assert fact_rows == distinct_ids, "fact_tickets contains duplicate ticket_id values"
 
-        # daily_tickets conservation: created == fact_rows, and closed + open == created
-        daily_created, daily_closed, daily_open = con.execute(
+        # daily_tickets conservation: created and closed totals match fact_tickets
+        daily_created, daily_closed = con.execute(
             """
             SELECT
                 SUM(tickets_created),
-                SUM(tickets_closed),
-                SUM(tickets_open)
+                SUM(tickets_closed)
             FROM daily_tickets
             """
         ).fetchone()
         assert daily_created == fact_rows
-        assert daily_closed + daily_open == daily_created
+        assert daily_closed == fact_closed
+
+        # End-of-period open backlog matches currently open tickets in fact_tickets
+        final_open = con.execute(
+            """
+            SELECT SUM (tickets_open)
+            FROM daily_tickets
+            WHERE ticket_date = (SELECT MAX(ticket_date) FROM daily_tickets)
+            """
+        ).fetchone()[0]
+        assert final_open == fact_open
     finally:
         con.close()
 
-        # Re-running build_tables is idempotent
+        # Re-running build_tables is idempotent (kept outside finally)
         rerun_counts = build_tables(db_path=temp_db, sql_dir=DEFAULT_SQL_DIR)
         assert rerun_counts == counts
